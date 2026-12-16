@@ -17,6 +17,7 @@
 package wss
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -85,8 +86,15 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 			cfg: listener.cfg,
 		}
 
+		ctx := r.Context()
+		if listener.cfg.HandshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, listener.cfg.HandshakeTimeout)
+			defer cancel()
+		}
+
 		tlsConn := tls.Server(connWrapper, cfg)
-		if err = tlsConn.Handshake(); err != nil {
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
 			log.Error("unable to establish tls over websocket", "error", err)
 			_ = c.Close()
 			return

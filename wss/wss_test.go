@@ -29,12 +29,16 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/openziti/identity"
 	"github.com/openziti/transport/v2"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,4 +136,121 @@ func TestListenerAcceptsTlsOverWebsocket(t *testing.T) {
 	_, err = io.ReadFull(conn, buf)
 	req.NoError(err)
 	req.Equal("hello", string(buf))
+}
+
+// startWebsocketServer serves websocket upgrades over TLS with cert and hands each upgraded connection
+// to handle. With a nil handle, upgrade requests are never answered. Connections are held open until
+// the test ends.
+func startWebsocketServer(t *testing.T, cert tls.Certificate, handle func(ws *websocket.Conn)) url.URL {
+	testDone := make(chan struct{})
+	upgrader := websocket.Upgrader{}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handle == nil {
+			<-testDone
+			return
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		handle(ws)
+		<-testDone
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+
+	t.Cleanup(func() {
+		close(testDone)
+		srv.Close()
+	})
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	u.Scheme = "wss"
+	u.Path = "/ws"
+	return *u
+}
+
+// requireDialFails dials u with a short timeout and fails the test unless the dial returns an error
+// well within the limit.
+func requireDialFails(t *testing.T, u url.URL, cert tls.Certificate, pool *x509.CertPool) {
+	type result struct {
+		conn transport.Conn
+		err  error
+	}
+
+	done := make(chan result, 1)
+	go func() {
+		conn, err := Dial("test", u, clientIdentity(cert, pool), 200*time.Millisecond, nil)
+		done <- result{conn, err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.conn != nil {
+			_ = r.conn.Close()
+		}
+		require.Error(t, r.err, "dial succeeded against a peer that never completes the handshake")
+	case <-time.After(5 * time.Second):
+		t.Fatal("dial still blocked after 5s")
+	}
+}
+
+func TestDialRunsTlsOverWebsocket(t *testing.T) {
+	req := require.New(t)
+
+	cert, pool := newTestCert(t)
+	u := startWebsocketServer(t, cert, func(ws *websocket.Conn) {
+		tlsConn := tls.Server(&connImpl{ws: ws}, &tls.Config{Certificates: []tls.Certificate{cert}})
+		_, _ = io.WriteString(tlsConn, "hello")
+	})
+
+	conn, err := Dial("test", u, clientIdentity(cert, pool), time.Second, nil)
+	req.NoError(err)
+	defer func() { _ = conn.Close() }()
+
+	buf := make([]byte, len("hello"))
+	_, err = io.ReadFull(conn, buf)
+	req.NoError(err)
+	req.Equal("hello", string(buf))
+	req.Nil(websocket.DefaultDialer.TLSClientConfig, "Dial changed the shared default dialer")
+}
+
+func TestDialTimesOutWhenTlsOverWebsocketNeverHandshakes(t *testing.T) {
+	cert, pool := newTestCert(t)
+	u := startWebsocketServer(t, cert, func(*websocket.Conn) {})
+	requireDialFails(t, u, cert, pool)
+}
+
+func TestDialTimesOutWhenUpgradeIsNeverAnswered(t *testing.T) {
+	cert, pool := newTestCert(t)
+	u := startWebsocketServer(t, cert, nil)
+	requireDialFails(t, u, cert, pool)
+}
+
+func TestListenerClosesWebsocketThatNeverStartsTls(t *testing.T) {
+	req := require.New(t)
+
+	cert, pool := newTestCert(t)
+	bindAddress := freeLoopbackAddress(t)
+
+	closer, err := Listen(bindAddress, "test", serverIdentity(t, cert), func(transport.Conn) {}, transport.Configuration{"handshakeTimeout": 1})
+	req.NoError(err)
+	defer func() { _ = closer.Close() }()
+
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: pool, NextProtos: []string{"http/1.1"}}}
+	ws, _, err := dialer.Dial("wss://"+bindAddress+"/ws", nil)
+	req.NoError(err)
+	defer func() { _ = ws.Close() }()
+
+	// Upgrade, then never send a ClientHello. The listener should give up and close the websocket.
+	req.NoError(ws.SetReadDeadline(time.Now().Add(5 * time.Second)))
+	_, _, err = ws.ReadMessage()
+	req.Error(err)
+
+	// gorilla hides the deadline error behind its own type, so check Timeout rather than errors.Is.
+	var netErr net.Error
+	req.False(errors.As(err, &netErr) && netErr.Timeout(), "listener still waiting for the TLS handshake after 5s")
 }
