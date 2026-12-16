@@ -1,0 +1,200 @@
+/*
+	Copyright NetFoundry Inc.
+
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at
+
+	https://www.apache.org/licenses/LICENSE-2.0
+
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+*/
+
+package proxies
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	target = "example.com:443"
+
+	// dialLimit is how long a test waits for a dial that should fail on its own timeout or context.
+	dialLimit = 5 * time.Second
+)
+
+// startProxy runs a fake proxy on a loopback port, handing each accepted connection to handle. Every
+// accepted connection is closed when the test ends, which also releases any dial still blocked on it.
+func startProxy(t *testing.T, handle func(c net.Conn)) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	testDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(testDone)
+		_ = l.Close()
+	})
+
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				<-testDone
+				_ = c.Close()
+			}()
+			go handle(c)
+		}
+	}()
+
+	return l.Addr().String()
+}
+
+// silent accepts the CONNECT and never answers.
+func silent(net.Conn) {}
+
+// tunnelToEcho answers the CONNECT with 200 and then echoes whatever the client sends.
+func tunnelToEcho(c net.Conn) {
+	br := bufio.NewReader(c)
+	if _, err := http.ReadRequest(br); err != nil {
+		return
+	}
+	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		return
+	}
+	_, _ = io.Copy(c, br)
+}
+
+// badGateway answers the CONNECT with 502.
+func badGateway(c net.Conn) {
+	if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
+		return
+	}
+	_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nbad")
+}
+
+// dialWithin runs dial and fails the test if it hasn't returned within dialLimit.
+func dialWithin(t *testing.T, dial func() (net.Conn, error)) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+
+	done := make(chan result, 1)
+	go func() {
+		c, err := dial()
+		done <- result{c, err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.conn, r.err
+	case <-time.After(dialLimit):
+		t.Fatalf("dial still blocked after %v", dialLimit)
+		return nil, nil
+	}
+}
+
+func TestDialTimesOutWhenProxyNeverAnswers(t *testing.T) {
+	proxyAddr := startProxy(t, silent)
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, 200*time.Millisecond)
+
+	conn, err := dialWithin(t, func() (net.Conn, error) {
+		return dialer.Dial("tcp", target)
+	})
+
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+}
+
+func TestDialContextDeadlineWhenProxyNeverAnswers(t *testing.T) {
+	proxyAddr := startProxy(t, silent)
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	conn, err := dialWithin(t, func() (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", target)
+	})
+
+	require.Nil(t, conn)
+	require.Error(t, err)
+}
+
+func TestDialContextCancelWhenProxyNeverAnswers(t *testing.T) {
+	proxyAddr := startProxy(t, silent)
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, 0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+
+	conn, err := dialWithin(t, func() (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", target)
+	})
+
+	require.Nil(t, conn)
+	require.Error(t, err)
+}
+
+func TestConnectTimesOutWhenProxyNeverAnswers(t *testing.T) {
+	proxyAddr := startProxy(t, silent)
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, 200*time.Millisecond)
+
+	c, err := net.Dial("tcp", proxyAddr)
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+
+	_, err = dialWithin(t, func() (net.Conn, error) {
+		return nil, dialer.Connect(c, target)
+	})
+
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+}
+
+func TestDialLeavesNoDeadlineOnTunnel(t *testing.T) {
+	req := require.New(t)
+
+	proxyAddr := startProxy(t, tunnelToEcho)
+	timeout := 100 * time.Millisecond
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, timeout)
+
+	conn, err := dialer.Dial("tcp", target)
+	req.NoError(err)
+	defer func() { _ = conn.Close() }()
+
+	time.Sleep(3 * timeout)
+
+	_, err = conn.Write([]byte("ping"))
+	req.NoError(err)
+
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(conn, buf)
+	req.NoError(err)
+	req.Equal("ping", string(buf))
+}
+
+func TestDialReportsProxyError(t *testing.T) {
+	proxyAddr := startProxy(t, badGateway)
+	dialer := NewHttpConnectProxyDialer(nil, proxyAddr, nil, time.Second)
+
+	conn, err := dialer.Dial("tcp", target)
+
+	require.Nil(t, conn)
+	require.ErrorContains(t, err, "received 502 instead of 200 OK")
+}
