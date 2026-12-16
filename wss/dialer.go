@@ -19,6 +19,7 @@
 package wss
 
 import (
+	"context"
 	"crypto/tls"
 	"net/url"
 	"time"
@@ -32,22 +33,40 @@ import (
 
 var log = logging.For("transport.wss")
 
-func Dial(name string, u url.URL, i *identity.TokenId, _ time.Duration, _ transport.Configuration) (transport.Conn, error) {
-	tlsConfig := ClientTLSConfig(u, i)
-	websocket.DefaultDialer.TLSClientConfig = tlsConfig
+// Dial opens a websocket to u and runs a TLS session over it as i. A timeout greater than zero bounds
+// the websocket upgrade and the TLS handshake together.
+func Dial(name string, u url.URL, i *identity.TokenId, timeout time.Duration, _ transport.Configuration) (transport.Conn, error) {
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
-	wsConn, httpResp, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	tlsConfig := ClientTLSConfig(u, i)
+
+	// A copy, so the identity's TLS config stays off the shared default dialer.
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = tlsConfig
+
+	wsConn, httpResp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	log.Debug("httpResp", "status", httpResp.Status)
+
+	tlsConn := tls.Client(&connImpl{ws: wsConn}, tlsConfig)
+	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		_ = wsConn.Close()
+		return nil, err
+	}
 
 	detail := &transport.ConnectionDetail{
 		Address: Type + ":" + u.Host,
 		InBound: false,
 		Name:    name,
 	}
-	return transporttls.NewConnection(detail, tls.Client(&connImpl{ws: wsConn}, tlsConfig)), nil
+	return transporttls.NewConnection(detail, tlsConn), nil
 }
 
 func DialWithLocalBinding(name string, u url.URL, localBinding string, i *identity.TokenId, timeout time.Duration, tcfg transport.Configuration) (transport.Conn, error) {
