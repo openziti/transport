@@ -19,6 +19,7 @@ package proxies
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -41,7 +42,7 @@ var expiredDeadline = time.Unix(1, 0)
 // NewHttpConnectProxyDialer returns a dialer that reaches targets through the HTTP CONNECT proxy at
 // addr. dialer opens the connection to the proxy; nil means a net.Dialer. A timeout greater than zero
 // bounds each dial as a whole, from connecting to the proxy through reading its response. auth, if
-// non-nil, is sent as basic credentials in the CONNECT request's Authorization header.
+// non-nil, is sent as basic credentials in the CONNECT request's Proxy-Authorization header.
 func NewHttpConnectProxyDialer(dialer proxy.Dialer, addr string, auth *proxy.Auth, timeout time.Duration) *HttpConnectProxyDialer {
 	return &HttpConnectProxyDialer{
 		dialer:  dialer,
@@ -155,7 +156,8 @@ func (self *HttpConnectProxyDialer) exchange(c net.Conn, addr string) error {
 		Close:  false,
 	}
 	if self.auth != nil {
-		req.SetBasicAuth(self.auth.User, self.auth.Password)
+		credentials := base64.StdEncoding.EncodeToString([]byte(self.auth.User + ":" + self.auth.Password))
+		req.Header.Set("Proxy-Authorization", "Basic "+credentials)
 	}
 	req.Header.Set("User-Agent", "ziti-transport")
 

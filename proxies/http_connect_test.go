@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/proxy"
 )
 
 const (
@@ -234,4 +235,26 @@ func TestDialKeepsTunnelBytesSentWithResponse(t *testing.T) {
 			req.Equal(greeting, string(buf))
 		})
 	}
+}
+
+func TestDialSendsProxyAuthorization(t *testing.T) {
+	proxyAddr := startProxy(t, func(c net.Conn) {
+		r, err := http.ReadRequest(bufio.NewReader(c))
+		if err != nil {
+			return
+		}
+		switch {
+		case r.Header.Get("Authorization") != "":
+			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+		case r.Header.Get("Proxy-Authorization") != "Basic dXNlcjpwYXNz": // user:pass
+			_, _ = io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+		default:
+			_, _ = io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+		}
+	})
+
+	auth := &proxy.Auth{User: "user", Password: "pass"}
+	conn, err := NewHttpConnectProxyDialer(nil, proxyAddr, auth, time.Second).Dial("tcp", target)
+	require.NoError(t, err)
+	_ = conn.Close()
 }
