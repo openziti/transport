@@ -163,21 +163,33 @@ func (self *HttpConnectProxyDialer) exchange(c net.Conn, addr string) error {
 		return errors.Wrapf(err, "unable to send connect request to proxy server at %s", self.address)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(c), req)
+	// Any bytes after the response headers come from the target, so the reader must not buffer past them.
+	resp, err := http.ReadResponse(bufio.NewReader(oneByteReader{c}), req)
 	if err != nil {
 		return errors.Wrapf(err, "unable to read response to connect request to proxy server at %s", self.address)
 	}
 
-	defer func() {
-		log.Debug("closing resp body")
-		_ = resp.Body.Close()
-	}()
-
 	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
 		respBody, _ := io.ReadAll(resp.Body)
 		log.Error("proxy returned error", "body", string(respBody))
 		return errors.Errorf("received %v instead of 200 OK in response to connect request to proxy server at %s", resp.StatusCode, self.address)
 	}
 
+	// A 200 to CONNECT has no body whatever its headers say (RFC 9110 9.3.6); closing resp.Body could
+	// read tunnel data, so it is left alone.
 	return nil
+}
+
+// oneByteReader limits each Read to one byte, so a bufio.Reader over it reads only as far as its caller
+// looks.
+type oneByteReader struct {
+	io.Reader
+}
+
+func (self oneByteReader) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
+	}
+	return self.Reader.Read(p)
 }

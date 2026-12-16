@@ -198,3 +198,40 @@ func TestDialReportsProxyError(t *testing.T) {
 	require.Nil(t, conn)
 	require.ErrorContains(t, err, "received 502 instead of 200 OK")
 }
+
+func TestDialKeepsTunnelBytesSentWithResponse(t *testing.T) {
+	const greeting = "SSH-2.0-test\r\n"
+
+	tests := []struct {
+		name     string
+		response string
+	}{
+		{"http/1.1", "HTTP/1.1 200 Connection established\r\n\r\n"},
+		{"http/1.0", "HTTP/1.0 200 Connection established\r\n\r\n"},
+		{"content-length on 200", "HTTP/1.1 200 Connection established\r\nContent-Length: 5\r\n\r\n"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req := require.New(t)
+
+			// One write, so the target's greeting arrives together with the proxy's response.
+			proxyAddr := startProxy(t, func(c net.Conn) {
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
+					return
+				}
+				_, _ = io.WriteString(c, test.response+greeting)
+			})
+
+			conn, err := NewHttpConnectProxyDialer(nil, proxyAddr, nil, time.Second).Dial("tcp", target)
+			req.NoError(err)
+			defer func() { _ = conn.Close() }()
+
+			req.NoError(conn.SetReadDeadline(time.Now().Add(dialLimit)))
+			buf := make([]byte, len(greeting))
+			_, err = io.ReadFull(conn, buf)
+			req.NoError(err)
+			req.Equal(greeting, string(buf))
+		})
+	}
+}
