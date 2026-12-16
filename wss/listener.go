@@ -147,13 +147,15 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 	tlsConfig.ClientAuth = tls.NoClientCert
 	tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2", "http/1.1")
 
+	// The server writes its TLSConfig when it starts serving, and an identity's GetConfigForClient
+	// returns tlsConfig itself to every handshake, so the server gets its own copy.
 	httpServer := &http.Server{
 		Addr:         bindAddress,
 		WriteTimeout: cfg.WriteTimeout,
 		ReadTimeout:  cfg.ReadTimeout,
 		IdleTimeout:  cfg.IdleTimeout,
 		Handler:      router,
-		TLSConfig:    tlsConfig,
+		TLSConfig:    tlsConfig.Clone(),
 	}
 
 	nl, err := transporttls.ListenTLS(bindAddress, "wss", tlsConfig)

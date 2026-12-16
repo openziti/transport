@@ -124,9 +124,12 @@ func (self *tlsListener) tlsAccept(conn transport.Conn) {
 	self.connCh <- c
 }
 
-// ListenTLS returns net.Listener that is attached to shared listener with protocols (ALPN)
-// specified by config.NextProtos
-// It can be used in http.Server or other standard components
+// ListenTLS returns a net.Listener attached to the shared listener at bindAddress for the protocols
+// (ALPN) in config.NextProtos, for use with http.Server or other standard components. The listener
+// keeps a shallow copy of config (see tls.Config.Clone), so the caller may go on to set config's
+// fields, for example as an http.Server's TLSConfig, without affecting the listener's handshakes.
+// The copy doesn't cover a config that config.GetConfigForClient returns: handshakes use that config
+// as it is, so the caller must not hand it to anything that writes it, such as an http.Server.
 func ListenTLS(bindAddress, name string, config *tls.Config) (net.Listener, error) {
 	log := logging.For("transport.tls").With("endpoint", name+"/"+Type+":"+bindAddress)
 
@@ -134,7 +137,7 @@ func ListenTLS(bindAddress, name string, config *tls.Config) (net.Listener, erro
 
 	handler := &protocolHandler{
 		name:    name,
-		tls:     config,
+		tls:     config.Clone(),
 		acceptF: l.tlsAccept,
 	}
 
