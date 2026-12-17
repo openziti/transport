@@ -27,6 +27,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -253,4 +254,46 @@ func TestListenerClosesWebsocketThatNeverStartsTls(t *testing.T) {
 	// gorilla hides the deadline error behind its own type, so check Timeout rather than errors.Is.
 	var netErr net.Error
 	req.False(errors.As(err, &netErr) && netErr.Timeout(), "listener still waiting for the TLS handshake after 5s")
+}
+
+func TestKeepAliveRecordsPongsWhileAnotherGoroutineReads(t *testing.T) {
+	req := require.New(t)
+
+	cert, pool := newTestCert(t)
+	connC := make(chan *connImpl, 1)
+	u := startWebsocketServer(t, cert, func(ws *websocket.Conn) {
+		conn := &connImpl{
+			ws:  ws,
+			log: slog.New(slog.DiscardHandler),
+			cfg: &Config{PingInterval: 10 * time.Millisecond, PongTimeout: time.Minute},
+		}
+		conn.keepAlive()
+		connC <- conn
+
+		// Read as the goroutine handed the connection would; gorilla handles pongs inside these reads.
+		buf := make([]byte, 16)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	})
+
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: pool}}
+	ws, _, err := dialer.Dial(u.String(), nil)
+	req.NoError(err)
+	defer func() { _ = ws.Close() }()
+
+	// The client answers pings while it reads.
+	go func() {
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	conn := <-connC
+	start := conn.lastPong.Load()
+	req.Eventually(func() bool { return conn.lastPong.Load().After(start) }, 5*time.Second, 10*time.Millisecond, "no pong recorded")
 }

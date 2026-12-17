@@ -24,6 +24,7 @@ import (
 	"log/slog"
 
 	"github.com/gorilla/websocket"
+	"github.com/openziti/foundation/v2/concurrenz"
 )
 
 type connImpl struct {
@@ -32,6 +33,7 @@ type connImpl struct {
 	log      *slog.Logger
 	cfg      *Config
 	mu       sync.Mutex
+	lastPong concurrenz.AtomicValue[time.Time]
 }
 
 func (self *connImpl) Read(b []byte) (int, error) {
@@ -64,17 +66,21 @@ func (self *connImpl) Close() error {
 	return self.ws.Close()
 }
 
-// pinger sends ping messages on an interval for client keep-alive.
-func (self *connImpl) pinger() {
-
-	lastResponse := time.Now()
-
+// keepAlive installs the pong handler and starts pinging. gorilla runs the pong handler from reads, so
+// keepAlive must be called before any other goroutine reads the websocket.
+func (self *connImpl) keepAlive() {
+	self.lastPong.Store(time.Now())
 	self.ws.SetPongHandler(func(msg string) error {
 		self.log.Debug("connImpl.pongHandler received websocket Pong", "msg", msg)
-		lastResponse = time.Now()
+		self.lastPong.Store(time.Now())
 		return nil
 	})
+	go self.pinger()
+}
 
+// pinger sends ping messages on an interval for client keep-alive, and closes the websocket when pongs
+// stop arriving within PongTimeout.
+func (self *connImpl) pinger() {
 	ticker := time.NewTicker(self.cfg.PingInterval)
 	defer ticker.Stop()
 	for {
@@ -88,7 +94,7 @@ func (self *connImpl) pinger() {
 			_ = self.ws.Close()
 			return
 		}
-		if time.Since(lastResponse) > self.cfg.PongTimeout {
+		if time.Since(self.lastPong.Load()) > self.cfg.PongTimeout {
 			self.log.Error("connImpl.pinger PongTimeout exceeded, closing WebSocket")
 			if err = self.ws.Close(); err != nil {
 				self.log.Error("error closing conn after connImpl.pinger PongTimeout exceeded", "error", err)

@@ -49,7 +49,6 @@ type wssListener struct {
 	log      *slog.Logger
 	acceptF  func(transport.Conn)
 	cfg      *Config
-	ctr      int64
 	upgrader websocket.Upgrader
 }
 
@@ -68,8 +67,6 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 
 		var zero time.Time
 		_ = c.SetReadDeadline(zero)
-
-		listener.ctr++
 
 		cfg := listener.cfg.Identity.ServerTLSConfig()
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
@@ -106,14 +103,14 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 			Name:    Type,
 		}
 
-		connection := transporttls.NewConnection(detail, tlsConn)
-		listener.acceptF(connection) // pass the Websocket to the goroutine that will validate the HELLO handshake
-
 		// keep the Websocket alive via ping/pong control-frame msgs
 		// so it doesn't close unnecessarily thus causing ZBR to encounter
 		// unnecessary 'channel unavailable' conditions thus causing too
 		// frequent Page reboots on the client-side
-		go connWrapper.pinger()
+		connWrapper.keepAlive()
+
+		connection := transporttls.NewConnection(detail, tlsConn)
+		listener.acceptF(connection) // pass the Websocket to the goroutine that will validate the HELLO handshake
 	}
 }
 
@@ -136,7 +133,6 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 		log:     log,
 		acceptF: acceptF,
 		cfg:     cfg,
-		ctr:     0,
 	}
 
 	// Set up the HTTP -> Websocket upgrader options with a local upgrader to avoid races
