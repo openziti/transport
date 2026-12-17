@@ -447,6 +447,49 @@ func TestListenTLSSelectsH2(t *testing.T) {
 	req.Equal("http/1.1", negotiated("http/1.1"), "client offering http/1.1 only")
 }
 
+func TestListenTLSNoALPN(t *testing.T) {
+	t.Run("a client that offers no protocol reaches the http/1.1 handler", func(t *testing.T) {
+		req := require.New(t)
+		ident := &identity.TokenId{Identity: serverId, Token: "test"}
+		testAddress := "localhost:14446"
+		config := ident.ServerTLSConfig().Clone()
+		config.NextProtos = []string{"h2", "http/1.1"}
+		httpListener, err := ListenTLS(testAddress, "web", config)
+		req.NoError(err)
+		defer func() { _ = httpListener.Close() }()
+		fooListener, err := Listen(testAddress, "fooListener", ident, makeGreeter("foo"), "foo")
+		req.NoError(err)
+		defer func() { _ = fooListener.Close() }()
+
+		conn, err := tls.Dial("tcp", testAddress, clientId.ClientTLSConfig())
+
+		req.NoError(err, "a client without ALPN must complete the handshake")
+		defer func() { _ = conn.Close() }()
+		accepted, err := httpListener.Accept()
+		req.NoError(err)
+		defer func() { _ = accepted.Close() }()
+		req.Equal(conn.LocalAddr().String(), accepted.RemoteAddr().String(), "the http listener must receive the connection")
+	})
+
+	t.Run("a client that offers no protocol prefers the handler registered without one", func(t *testing.T) {
+		req := require.New(t)
+		ident := &identity.TokenId{Identity: serverId, Token: "test"}
+		testAddress := "localhost:14447"
+		config := ident.ServerTLSConfig().Clone()
+		config.NextProtos = []string{"h2", "http/1.1"}
+		httpListener, err := ListenTLS(testAddress, "web", config)
+		req.NoError(err)
+		defer func() { _ = httpListener.Close() }()
+		barListener, err := Listen(testAddress, "barListener", ident, makeGreeter("bar"))
+		req.NoError(err)
+		defer func() { _ = barListener.Close() }()
+
+		err = checkClient(testAddress, "", "bar", t)
+
+		req.NoError(err)
+	})
+}
+
 func TestListenSingleProto(t *testing.T) {
 	req := require.New(t)
 

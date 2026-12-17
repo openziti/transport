@@ -25,6 +25,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/openziti/foundation/v2/logging"
+	"github.com/openziti/foundation/v2/tlz"
 	"github.com/openziti/identity"
 	"github.com/openziti/transport/v2"
 	transporttls "github.com/openziti/transport/v2/tls"
@@ -32,11 +33,25 @@ import (
 
 var log = logging.For("transport.wss")
 
-func Dial(name string, u url.URL, i *identity.TokenId, _ time.Duration, _ transport.Configuration) (transport.Conn, error) {
-	tlsConfig := ClientTLSConfig(u, i)
-	websocket.DefaultDialer.TLSClientConfig = tlsConfig
+// Dial opens a websocket to u and returns a TLS connection that runs inside it.
+func Dial(name string, u url.URL, i *identity.TokenId, timeout time.Duration, tcfg transport.Configuration) (transport.Conn, error) {
+	return DialWithTlsConfig(name, u, i, timeout, tcfg, nil)
+}
 
-	wsConn, httpResp, err := websocket.DefaultDialer.Dial(u.String(), nil)
+// DialWithTlsConfig opens a websocket to u and returns a TLS connection that runs inside it. A non-nil
+// tlsOverride is applied over the identity's client TLS settings on the HTTPS socket and on the TLS inside
+// the websocket.
+func DialWithTlsConfig(name string, u url.URL, i *identity.TokenId, _ time.Duration, _ transport.Configuration, tlsOverride *tlz.Config) (transport.Conn, error) {
+	tlsConfig := ClientTLSConfig(u, i)
+	if tlsOverride != nil {
+		tlsConfig = tlsConfig.Clone()
+		tlsOverride.Apply(tlsConfig)
+	}
+
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = tlsConfig
+
+	wsConn, httpResp, err := dialer.Dial(u.String(), nil)
 	if err != nil {
 		return nil, err
 	}

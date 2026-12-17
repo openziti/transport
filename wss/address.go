@@ -36,13 +36,16 @@ type address struct {
 }
 
 func (a address) Dial(name string, i *identity.TokenId, t time.Duration, c transport.Configuration) (transport.Conn, error) {
+	tlsOverride, err := c.GetTlsConfig()
+	if err != nil {
+		return nil, err
+	}
 	u := url.URL{Scheme: "wss", Host: a.bindableAddress(), Path: "/ws"}
-	return Dial(name, u, i, t, c)
+	return DialWithTlsConfig(name, u, i, t, c, tlsOverride)
 }
 
-func (a address) DialWithLocalBinding(name string, localBinding string, i *identity.TokenId, t time.Duration, c transport.Configuration) (transport.Conn, error) {
-	u := url.URL{Scheme: "wss", Host: a.bindableAddress(), Path: "/ws"}
-	return DialWithLocalBinding(name, u, localBinding, i, t, c)
+func (a address) DialWithLocalBinding(name string, _ string, i *identity.TokenId, t time.Duration, c transport.Configuration) (transport.Conn, error) {
+	return a.Dial(name, i, t, c)
 }
 
 func (a address) Listen(name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration) (io.Closer, error) {
@@ -52,7 +55,11 @@ func (a address) Listen(name string, i *identity.TokenId, acceptF func(transport
 			wssConfig = v.(map[interface{}]interface{})
 		}
 	}
-	return Listen(a.bindableAddress(), name, i, acceptF, wssConfig)
+	tlsOverride, err := tcfg.GetTlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	return ListenWithTlsConfig(a.bindableAddress(), name, i, acceptF, wssConfig, tlsOverride)
 }
 
 func (a address) MustListen(name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration) io.Closer {
