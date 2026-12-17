@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/openziti/foundation/v2/logging"
+	"github.com/openziti/foundation/v2/tlz"
 	"github.com/openziti/identity"
 	"github.com/openziti/transport/v2"
 	"github.com/openziti/transport/v2/proxies"
@@ -32,6 +33,12 @@ func Dial(a address, name string, i *identity.TokenId, timeout time.Duration, pr
 }
 
 func DialWithLocalBinding(a address, name, localBinding string, i *identity.TokenId, timeout time.Duration, proxyConf *transport.ProxyConfiguration, protocols ...string) (transport.Conn, error) {
+	return DialWithTlsConfig(a, name, localBinding, i, timeout, proxyConf, nil, protocols...)
+}
+
+// DialWithTlsConfig opens a TLS connection to a. A non-nil tlsConfig is applied over the identity's client
+// TLS settings.
+func DialWithTlsConfig(a address, name, localBinding string, i *identity.TokenId, timeout time.Duration, proxyConf *transport.ProxyConfiguration, tlsConfig *tlz.Config, protocols ...string) (transport.Conn, error) {
 	destination := a.bindableAddress()
 	dialer, err := transport.NewDialerWithLocalBinding("tcp", timeout, localBinding)
 	if err != nil {
@@ -45,6 +52,10 @@ func DialWithLocalBinding(a address, name, localBinding string, i *identity.Toke
 	if len(protocols) > 0 {
 		tlsCfg = tlsCfg.Clone()
 		tlsCfg.NextProtos = append(tlsCfg.NextProtos, protocols...)
+	}
+	if tlsConfig != nil {
+		tlsCfg = tlsCfg.Clone()
+		tlsConfig.Apply(tlsCfg)
 	}
 
 	var tlsConn *tls.Conn
