@@ -18,6 +18,7 @@ package tls
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -72,6 +73,26 @@ func TestListenTLSCloseClosesWaitingAndLateConnections(t *testing.T) {
 
 	_, err = listener.Accept()
 	req.ErrorIs(err, net.ErrClosed)
+}
+
+func TestListenTLSFailsHandshakeWhenGetConfigForClientFails(t *testing.T) {
+	config := serverId.ServerTLSConfig()
+	config.ClientAuth = tls.NoClientCert
+	config.NextProtos = []string{"test-proto"}
+	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		return nil, errors.New("no config for this client")
+	}
+
+	address := freeLoopbackAddress(t)
+	l, err := ListenTLS(address, "test", config)
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+
+	conn, err := tls.Dial("tcp", address, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"test-proto"}})
+	if err == nil {
+		_ = conn.Close()
+	}
+	require.Error(t, err, "handshake succeeded with the handler's base config after GetConfigForClient failed")
 }
 
 func TestListenTLSAcceptReturnsNoConnectionAfterClose(t *testing.T) {

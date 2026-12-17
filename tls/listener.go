@@ -378,7 +378,10 @@ func (self *sharedListener) getConfig(info *tls.ClientHelloInfo) (*tls.Config, e
 		*handlerOut = handler
 		cfg := handler.tls
 		if cfg.GetConfigForClient != nil {
-			c, _ := cfg.GetConfigForClient(info)
+			c, err := cfg.GetConfigForClient(info)
+			if err != nil {
+				return nil, fmt.Errorf("unable to get TLS config for handler %s: %w", handler.name, err)
+			}
 			if c != nil {
 				cfg = c
 			}
