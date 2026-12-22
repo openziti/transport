@@ -40,7 +40,11 @@ func (a address) Dial(name string, i *identity.TokenId, timeout time.Duration, t
 	if err != nil {
 		return nil, errors.Wrapf(err, "unable to get proxy configuration")
 	}
-	return Dial(a, name, i, timeout, proxyConfig, tcfg.Protocols()...)
+	tlsConfig, err := tcfg.GetTlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	return DialWithTlsConfig(a, name, "", i, timeout, proxyConfig, tlsConfig, tcfg.Protocols()...)
 }
 
 func (a address) DialWithLocalBinding(name string, localBinding string, i *identity.TokenId, timeout time.Duration, tcfg transport.Configuration) (transport.Conn, error) {
@@ -48,11 +52,19 @@ func (a address) DialWithLocalBinding(name string, localBinding string, i *ident
 	if err != nil {
 		return nil, errors.Wrapf(err, "unable to get proxy configuration")
 	}
-	return DialWithLocalBinding(a, name, localBinding, i, timeout, proxyConfig, tcfg.Protocols()...)
+	tlsConfig, err := tcfg.GetTlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	return DialWithTlsConfig(a, name, localBinding, i, timeout, proxyConfig, tlsConfig, tcfg.Protocols()...)
 }
 
 func (a address) Listen(name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration) (io.Closer, error) {
-	return Listen(a.bindableAddress(), name, i, acceptF, tcfg.Protocols()...)
+	tlsConfig, err := tcfg.GetTlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	return ListenWithTlsConfig(a.bindableAddress(), name, i, acceptF, tlsConfig, tcfg.Protocols()...)
 }
 
 func (a address) MustListen(name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration) io.Closer {

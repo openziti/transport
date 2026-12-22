@@ -128,6 +128,7 @@ func (self *Config) Load(data map[interface{}]interface{}) error {
 	return nil
 }
 
+// Dump returns the settings as text for logging. It leaves out every identity key field.
 func (self *Config) Dump(name string) string {
 	out := name + "{\n"
 	out += fmt.Sprintf("\t%-30s %d\n", "writeTimeout", self.WriteTimeout)
@@ -140,12 +141,9 @@ func (self *Config) Dump(name string) string {
 	out += fmt.Sprintf("\t%-30s %d\n", "writeBufferSize", self.WriteBufferSize)
 	out += fmt.Sprintf("\t%-30s %t\n", "enableCompression", self.EnableCompression)
 	out += fmt.Sprintf("\t%-30s %s\n", "serverCert", self.Identity.GetConfig().ServerCert)
-	out += fmt.Sprintf("\t%-30s %s\n", "key", self.Identity.GetConfig().Key)
-	out += fmt.Sprintf("\t%-30s %s\n", "server_key", self.Identity.GetConfig().ServerKey)
 
 	for _, altServerCerts := range self.Identity.GetConfig().AltServerCerts {
 		out += fmt.Sprintf("\t%-30s %s\n", "alt_server_certs[%d].serverCert", altServerCerts.ServerCert)
-		out += fmt.Sprintf("\t%-30s %s\n", "alt_server_certs[%d].server_key", altServerCerts.ServerKey)
 	}
 
 	out += "}"

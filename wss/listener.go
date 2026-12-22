@@ -31,6 +31,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"github.com/openziti/foundation/v2/logging"
+	"github.com/openziti/foundation/v2/tlz"
 	"github.com/openziti/transport/v2"
 )
 
@@ -45,11 +46,12 @@ var (
 )
 
 type wssListener struct {
-	log      *slog.Logger
-	acceptF  func(transport.Conn)
-	cfg      *Config
-	ctr      int64
-	upgrader websocket.Upgrader
+	log         *slog.Logger
+	acceptF     func(transport.Conn)
+	cfg         *Config
+	tlsOverride *tlz.Config
+	ctr         int64
+	upgrader    websocket.Upgrader
 }
 
 /**
@@ -77,6 +79,7 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 		// Instead of using ClientCAs we should rely on VerifyPeerCertificate
 		// or VerifyConnection similar to how the controller does it
 		cfg.ClientCAs = cfg.RootCAs
+		listener.tlsOverride.Apply(cfg)
 		cfg.CipherSuites = append(cfg.CipherSuites, browZerRuntimeSdkSuites...)
 
 		connWrapper := &connImpl{
@@ -110,6 +113,12 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 }
 
 func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration) (io.Closer, error) {
+	return ListenWithTlsConfig(bindAddress, name, i, acceptF, tcfg, nil)
+}
+
+// ListenWithTlsConfig starts the HTTPS websocket server at bindAddress. A non-nil tlsOverride is applied over
+// the identity's server TLS settings on the HTTPS socket and on the TLS inside each websocket.
+func ListenWithTlsConfig(bindAddress string, name string, i *identity.TokenId, acceptF func(transport.Conn), tcfg transport.Configuration, tlsOverride *tlz.Config) (io.Closer, error) {
 	log := logging.For("transport.wss").With("endpoint", name+"/"+Type+":"+bindAddress)
 
 	cfg := NewDefaultConfig()
@@ -125,10 +134,11 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 	log.Info("starting HTTP (websocket) server", "bindAddress", bindAddress)
 
 	listener := &wssListener{
-		log:     log,
-		acceptF: acceptF,
-		cfg:     cfg,
-		ctr:     0,
+		log:         log,
+		acceptF:     acceptF,
+		cfg:         cfg,
+		tlsOverride: tlsOverride,
+		ctr:         0,
 	}
 
 	// Set up the HTTP -> Websocket upgrader options with a local upgrader to avoid races
@@ -146,6 +156,7 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 	tlsConfig := cfg.Identity.ServerTLSConfig()
 	tlsConfig.ClientAuth = tls.NoClientCert
 	tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2", "http/1.1")
+	tlsOverride.Apply(tlsConfig)
 
 	httpServer := &http.Server{
 		Addr:         bindAddress,

@@ -30,6 +30,7 @@ import (
 	"github.com/openziti/foundation/v2/concurrenz"
 	"github.com/openziti/foundation/v2/logging"
 	"github.com/openziti/foundation/v2/rate"
+	"github.com/openziti/foundation/v2/tlz"
 	"github.com/openziti/identity"
 	"github.com/openziti/transport/v2"
 )
@@ -41,6 +42,10 @@ const (
 )
 
 var noProtocol = ""
+
+// noProtocolCandidates lists the handler protocols tried, in order, for a client that offers no ALPN
+// protocol. HTTP/1.1 is last because an HTTPS client without ALPN speaks HTTP/1.1.
+var noProtocolCandidates = []string{noProtocol, "http/1.1"}
 
 type handlerKeyType struct{}
 
@@ -71,6 +76,12 @@ func init() {
 }
 
 func Listen(bindAddress, name string, i *identity.TokenId, acceptF func(transport.Conn), protocols ...string) (io.Closer, error) {
+	return ListenWithTlsConfig(bindAddress, name, i, acceptF, nil, protocols...)
+}
+
+// ListenWithTlsConfig registers a handler for protocols on the shared listener at bindAddress. A non-nil
+// tlsConfig is applied over the identity's server TLS settings for that handler's connections only.
+func ListenWithTlsConfig(bindAddress, name string, i *identity.TokenId, acceptF func(transport.Conn), tlsConfig *tlz.Config, protocols ...string) (io.Closer, error) {
 	log := logging.For("transport.tls").With("endpoint", name+"/"+Type+":"+bindAddress)
 
 	config := i.ServerTLSConfig().Clone()
@@ -78,9 +89,10 @@ func Listen(bindAddress, name string, i *identity.TokenId, acceptF func(transpor
 		config.NextProtos = append(config.NextProtos, protocols...)
 	}
 	result := &protocolHandler{
-		name:    name,
-		tls:     config,
-		acceptF: acceptF,
+		name:      name,
+		tls:       config,
+		tlsConfig: tlsConfig,
+		acceptF:   acceptF,
 	}
 
 	err := registerWithSharedListener(bindAddress, result)
@@ -151,11 +163,12 @@ func ListenTLS(bindAddress, name string, config *tls.Config) (net.Listener, erro
 }
 
 type protocolHandler struct {
-	name     string
-	listener *sharedListener
-	tls      *tls.Config
-	acceptF  func(conn transport.Conn)
-	closed   atomic.Bool
+	name      string
+	listener  *sharedListener
+	tls       *tls.Config
+	tlsConfig *tlz.Config
+	acceptF   func(conn transport.Conn)
+	closed    atomic.Bool
 }
 
 func (self *protocolHandler) Close() error {
@@ -325,12 +338,13 @@ func (self *sharedListener) getConfig(info *tls.ClientHelloInfo) (*tls.Config, e
 			proto, handler = p, h
 		}
 	} else {
-		if protos == nil {
-			protos = append(protos, noProtocol)
+		candidates := protos
+		if candidates == nil {
+			candidates = noProtocolCandidates
 		}
 
-		// protos is in client preference order, so the first match wins
-		for _, p := range protos {
+		// candidates is in preference order, so the first match wins
+		for _, p := range candidates {
 			h, found := self.handlers[p]
 			if found {
 				log.Debug("found handler for proto", "proto", p)
@@ -352,6 +366,7 @@ func (self *sharedListener) getConfig(info *tls.ClientHelloInfo) (*tls.Config, e
 		}
 		cfg = cfg.Clone()
 		cfg.NextProtos = []string{proto}
+		handler.tlsConfig.Apply(cfg)
 		return cfg, nil
 	}
 

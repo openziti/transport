@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/openziti/foundation/v2/logging"
+	"github.com/openziti/foundation/v2/tlz"
 	"github.com/openziti/identity"
 	"github.com/pkg/errors"
 	"golang.org/x/net/proxy"
@@ -41,6 +42,10 @@ const (
 
 	KeyHandshakeTimeout       = "handshakeTimeout"
 	KeyCachedHandshakeTimeout = "cachedHandshakeTimeout"
+
+	// KeyTlsConfig is the reserved key that holds a listener's or dialer's *tlz.Config override. Code sets
+	// it, a configuration file does not.
+	KeyTlsConfig = "tlsConfig"
 )
 
 type Configuration map[interface{}]interface{}
@@ -90,6 +95,26 @@ func (self Configuration) GetProxyConfiguration() (*ProxyConfiguration, error) {
 	}
 
 	self[KeyCachedProxyConfiguration] = result
+
+	return result, nil
+}
+
+// GetTlsConfig returns the TLS override stored under KeyTlsConfig, or nil when there is none. The transport
+// applies it over the TLS settings the identity provides.
+func (self Configuration) GetTlsConfig() (*tlz.Config, error) {
+	if self == nil {
+		return nil, nil
+	}
+
+	val, found := self[KeyTlsConfig]
+	if !found {
+		return nil, nil
+	}
+
+	result, ok := val.(*tlz.Config)
+	if !ok {
+		return nil, fmt.Errorf("invalid %s value, must be *tlz.Config, not %T", KeyTlsConfig, val)
+	}
 
 	return result, nil
 }
