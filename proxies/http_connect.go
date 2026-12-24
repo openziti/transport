@@ -19,6 +19,7 @@ package proxies
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -30,6 +31,18 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+var (
+	_ proxy.Dialer        = (*HttpConnectProxyDialer)(nil)
+	_ proxy.ContextDialer = (*HttpConnectProxyDialer)(nil)
+)
+
+// expiredDeadline is a deadline in the past, which fails pending reads and writes immediately.
+var expiredDeadline = time.Unix(1, 0)
+
+// NewHttpConnectProxyDialer returns a dialer that reaches targets through the HTTP CONNECT proxy at
+// addr. dialer opens the connection to the proxy; nil means a net.Dialer. A timeout greater than zero
+// bounds each dial as a whole, from connecting to the proxy through reading its response. auth, if
+// non-nil, is sent as basic credentials in the CONNECT request's Proxy-Authorization header.
 func NewHttpConnectProxyDialer(dialer proxy.Dialer, addr string, auth *proxy.Auth, timeout time.Duration) *HttpConnectProxyDialer {
 	return &HttpConnectProxyDialer{
 		dialer:  dialer,
@@ -39,6 +52,8 @@ func NewHttpConnectProxyDialer(dialer proxy.Dialer, addr string, auth *proxy.Aut
 	}
 }
 
+// HttpConnectProxyDialer dials targets through an HTTP CONNECT proxy. It implements proxy.Dialer and
+// proxy.ContextDialer.
 type HttpConnectProxyDialer struct {
 	dialer  proxy.Dialer
 	address string
@@ -46,17 +61,28 @@ type HttpConnectProxyDialer struct {
 	timeout time.Duration
 }
 
+// Dial is DialContext with a background context.
 func (self *HttpConnectProxyDialer) Dial(network, addr string) (net.Conn, error) {
-	dialer := self.dialer
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: self.timeout}
+	return self.DialContext(context.Background(), network, addr)
+}
+
+// DialContext connects to addr through the proxy and returns the tunneled connection with no deadline
+// set. ctx and the dialer's timeout both bound the dial, and whichever ends first applies. If the
+// dialer given to NewHttpConnectProxyDialer doesn't implement proxy.ContextDialer, its Dial is left
+// running when the dial ends first, and a connection it returns afterward is closed.
+func (self *HttpConnectProxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if self.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, self.timeout)
+		defer cancel()
 	}
-	c, err := dialer.Dial(network, self.address)
+
+	c, err := self.dialProxy(ctx, network)
 	if err != nil {
 		return nil, errors.Wrapf(err, "unable to connect to proxy server at %s", self.address)
 	}
 
-	if err = self.Connect(c, addr); err != nil {
+	if err = self.connect(ctx, c, addr); err != nil {
 		if closeErr := c.Close(); closeErr != nil {
 			logging.For("transport.proxies").Error("failed to close connection to proxy after connect error", "error", closeErr)
 		}
@@ -66,17 +92,86 @@ func (self *HttpConnectProxyDialer) Dial(network, addr string) (net.Conn, error)
 	return c, nil
 }
 
+func (self *HttpConnectProxyDialer) dialProxy(ctx context.Context, network string) (net.Conn, error) {
+	dialer := self.dialer
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
+	if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+		return contextDialer.DialContext(ctx, network, self.address)
+	}
+	if ctx.Done() == nil {
+		return dialer.Dial(network, self.address)
+	}
+
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	resultC := make(chan result, 1)
+	go func() {
+		conn, err := dialer.Dial(network, self.address)
+		resultC <- result{conn, err}
+	}()
+
+	select {
+	case r := <-resultC:
+		return r.conn, r.err
+	case <-ctx.Done():
+		// Only the abandoned dial's result is closed here, never one already handed to the caller.
+		go func() {
+			if r := <-resultC; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, context.Cause(ctx)
+	}
+}
+
+// Connect sends a CONNECT request for addr over c, an open connection to the proxy, and reads the
+// response. A timeout greater than zero bounds the exchange with a deadline on c, which is cleared
+// again on success. On error, c is unusable and the caller closes it.
 func (self *HttpConnectProxyDialer) Connect(c net.Conn, addr string) error {
+	ctx := context.Background()
+	if self.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, self.timeout)
+		defer cancel()
+	}
+	return self.connect(ctx, c, addr)
+}
+
+// connect runs the CONNECT exchange on c, bounded by ctx. If ctx can end, its deadline is set on c, and
+// ending ctx expires that deadline so a blocked write or read returns.
+func (self *HttpConnectProxyDialer) connect(ctx context.Context, c net.Conn, addr string) (err error) {
+	if ctx.Done() == nil {
+		return self.exchange(c, addr)
+	}
+
+	deadline, _ := ctx.Deadline()
+	if err = c.SetDeadline(deadline); err != nil {
+		return errors.Wrapf(err, "unable to set deadline for connect request to proxy server at %s", self.address)
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(expiredDeadline) })
+	defer func() {
+		if stop() {
+			if clearErr := c.SetDeadline(time.Time{}); clearErr != nil && err == nil {
+				err = errors.Wrapf(clearErr, "unable to clear deadline after connect request to proxy server at %s", self.address)
+			}
+		} else if err == nil {
+			// ctx ended, and its callback may still expire c's deadline, so c can't be handed back.
+			err = errors.Wrapf(context.Cause(ctx), "connect request to proxy server at %s abandoned", self.address)
+		}
+	}()
+
+	return self.exchange(c, addr)
+}
+
+func (self *HttpConnectProxyDialer) exchange(c net.Conn, addr string) error {
 	log := logging.For("transport.proxies")
 
 	log.Debug("create connect request", "addr", addr)
-
-	ctx := context.Background()
-	if self.timeout > 0 {
-		timeoutCtx, cancelF := context.WithTimeout(ctx, self.timeout)
-		defer cancelF()
-		ctx = timeoutCtx
-	}
 
 	req := &http.Request{
 		Method: http.MethodConnect,
@@ -85,9 +180,9 @@ func (self *HttpConnectProxyDialer) Connect(c net.Conn, addr string) error {
 		Header: http.Header{},
 		Close:  false,
 	}
-	req = req.WithContext(ctx)
 	if self.auth != nil {
-		req.SetBasicAuth(self.auth.User, self.auth.Password)
+		credentials := base64.StdEncoding.EncodeToString([]byte(self.auth.User + ":" + self.auth.Password))
+		req.Header.Set("Proxy-Authorization", "Basic "+credentials)
 	}
 	req.Header.Set("User-Agent", "ziti-transport")
 
@@ -95,21 +190,33 @@ func (self *HttpConnectProxyDialer) Connect(c net.Conn, addr string) error {
 		return errors.Wrapf(err, "unable to send connect request to proxy server at %s", self.address)
 	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(c), req)
+	// Any bytes after the response headers come from the target, so the reader must not buffer past them.
+	resp, err := http.ReadResponse(bufio.NewReader(oneByteReader{c}), req)
 	if err != nil {
 		return errors.Wrapf(err, "unable to read response to connect request to proxy server at %s", self.address)
 	}
 
-	defer func() {
-		log.Debug("closing resp body")
-		_ = resp.Body.Close()
-	}()
-
 	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
 		respBody, _ := io.ReadAll(resp.Body)
 		log.Error("proxy returned error", "body", string(respBody))
 		return errors.Errorf("received %v instead of 200 OK in response to connect request to proxy server at %s", resp.StatusCode, self.address)
 	}
 
+	// A 200 to CONNECT has no body whatever its headers say (RFC 9110 9.3.6); closing resp.Body could
+	// read tunnel data, so it is left alone.
 	return nil
+}
+
+// oneByteReader limits each Read to one byte, so a bufio.Reader over it reads only as far as its caller
+// looks.
+type oneByteReader struct {
+	io.Reader
+}
+
+func (self oneByteReader) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
+	}
+	return self.Reader.Read(p)
 }

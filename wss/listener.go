@@ -17,6 +17,7 @@
 package wss
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -48,7 +49,6 @@ type wssListener struct {
 	log      *slog.Logger
 	acceptF  func(transport.Conn)
 	cfg      *Config
-	ctr      int64
 	upgrader websocket.Upgrader
 }
 
@@ -68,8 +68,6 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 		var zero time.Time
 		_ = c.SetReadDeadline(zero)
 
-		listener.ctr++
-
 		cfg := listener.cfg.Identity.ServerTLSConfig()
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 
@@ -85,8 +83,15 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 			cfg: listener.cfg,
 		}
 
+		ctx := r.Context()
+		if listener.cfg.HandshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, listener.cfg.HandshakeTimeout)
+			defer cancel()
+		}
+
 		tlsConn := tls.Server(connWrapper, cfg)
-		if err = tlsConn.Handshake(); err != nil {
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
 			log.Error("unable to establish tls over websocket", "error", err)
 			_ = c.Close()
 			return
@@ -98,14 +103,14 @@ func (listener *wssListener) handleWebsocket(w http.ResponseWriter, r *http.Requ
 			Name:    Type,
 		}
 
-		connection := transporttls.NewConnection(detail, tlsConn)
-		listener.acceptF(connection) // pass the Websocket to the goroutine that will validate the HELLO handshake
-
 		// keep the Websocket alive via ping/pong control-frame msgs
 		// so it doesn't close unnecessarily thus causing ZBR to encounter
 		// unnecessary 'channel unavailable' conditions thus causing too
 		// frequent Page reboots on the client-side
-		go connWrapper.pinger()
+		connWrapper.keepAlive()
+
+		connection := transporttls.NewConnection(detail, tlsConn)
+		listener.acceptF(connection) // pass the Websocket to the goroutine that will validate the HELLO handshake
 	}
 }
 
@@ -128,7 +133,6 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 		log:     log,
 		acceptF: acceptF,
 		cfg:     cfg,
-		ctr:     0,
 	}
 
 	// Set up the HTTP -> Websocket upgrader options with a local upgrader to avoid races
@@ -147,13 +151,15 @@ func Listen(bindAddress string, name string, i *identity.TokenId, acceptF func(t
 	tlsConfig.ClientAuth = tls.NoClientCert
 	tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2", "http/1.1")
 
+	// The server writes its TLSConfig when it starts serving, and an identity's GetConfigForClient
+	// returns tlsConfig itself to every handshake, so the server gets its own copy.
 	httpServer := &http.Server{
 		Addr:         bindAddress,
 		WriteTimeout: cfg.WriteTimeout,
 		ReadTimeout:  cfg.ReadTimeout,
 		IdleTimeout:  cfg.IdleTimeout,
 		Handler:      router,
-		TLSConfig:    tlsConfig,
+		TLSConfig:    tlsConfig.Clone(),
 	}
 
 	nl, err := transporttls.ListenTLS(bindAddress, "wss", tlsConfig)

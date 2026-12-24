@@ -17,6 +17,7 @@
 package tls
 
 import (
+	"context"
 	"crypto/tls"
 	"time"
 
@@ -52,13 +53,26 @@ func DialWithLocalBinding(a address, name, localBinding string, i *identity.Toke
 	if proxyConf != nil && proxyConf.Type != transport.ProxyTypeNone {
 		if proxyConf.Type == transport.ProxyTypeHttpConnect {
 			log.Info("using http connect proxy", "address", proxyConf.Address)
+
+			// One deadline covers the proxy dial and the handshake, as tls.DialWithDialer does below.
+			ctx := context.Background()
+			if timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+
 			proxyDialer := proxies.NewHttpConnectProxyDialer(dialer, proxyConf.Address, proxyConf.Auth, timeout)
-			conn, err := proxyDialer.Dial("tcp", destination)
+			conn, err := proxyDialer.DialContext(ctx, "tcp", destination)
 			if err != nil {
 				return nil, err
 			}
 
 			tlsConn = tls.Client(conn, tlsCfg)
+			if err = tlsConn.HandshakeContext(ctx); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
 		} else {
 			return nil, errors.Errorf("unsupported proxy type %s", string(proxyConf.Type))
 		}

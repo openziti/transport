@@ -93,24 +93,34 @@ func Listen(bindAddress, name string, i *identity.TokenId, acceptF func(transpor
 }
 
 type tlsListener struct {
-	connCh  chan *Connection
-	handler *protocolHandler
-	closed  atomic.Bool
+	connCh      chan *Connection
+	closeNotify chan struct{}
+	handler     *protocolHandler
+	closed      atomic.Bool
 }
 
 func (self *tlsListener) Accept() (net.Conn, error) {
-	conn := <-self.connCh
-	if conn == nil {
+	select {
+	case conn := <-self.connCh:
+		// A handshake finishing after Close can still win its send, so check before handing it out.
+		if self.closed.Load() {
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
+		return conn.Conn, nil
+	case <-self.closeNotify:
 		return nil, net.ErrClosed
 	}
-	return conn.Conn, nil
 }
 
+// Close stops the listener and closes the connections still waiting for Accept, along with any whose
+// handshake finishes afterward.
 func (self *tlsListener) Close() error {
 	var err error
 	if self.closed.CompareAndSwap(false, true) {
 		err = self.handler.Close()
-		close(self.connCh)
+		close(self.closeNotify)
+		self.closeQueued()
 	}
 	return err
 }
@@ -121,31 +131,54 @@ func (self *tlsListener) Addr() net.Addr {
 
 func (self *tlsListener) tlsAccept(conn transport.Conn) {
 	c := conn.(*Connection)
-	self.connCh <- c
+	select {
+	case self.connCh <- c:
+		// Close may have drained connCh before this send landed.
+		if self.closed.Load() {
+			self.closeQueued()
+		}
+	case <-self.closeNotify:
+		_ = c.Close()
+	}
 }
 
-// ListenTLS returns net.Listener that is attached to shared listener with protocols (ALPN)
-// specified by config.NextProtos
-// It can be used in http.Server or other standard components
+// closeQueued closes the connections waiting in connCh.
+func (self *tlsListener) closeQueued() {
+	for {
+		select {
+		case conn := <-self.connCh:
+			_ = conn.Close()
+		default:
+			return
+		}
+	}
+}
+
+// ListenTLS returns a net.Listener attached to the shared listener at bindAddress for the protocols
+// (ALPN) in config.NextProtos, for use with http.Server or other standard components. The listener
+// keeps a shallow copy of config (see tls.Config.Clone), so the caller may go on to set config's
+// fields, for example as an http.Server's TLSConfig, without affecting the listener's handshakes.
+// The copy doesn't cover a config that config.GetConfigForClient returns: handshakes use that config
+// as it is, so the caller must not hand it to anything that writes it, such as an http.Server.
 func ListenTLS(bindAddress, name string, config *tls.Config) (net.Listener, error) {
 	log := logging.For("transport.tls").With("endpoint", name+"/"+Type+":"+bindAddress)
 
-	l := &tlsListener{}
+	// Registering makes the listener reachable from handshake goroutines, so it must be complete first.
+	l := &tlsListener{
+		connCh:      make(chan *Connection, 16),
+		closeNotify: make(chan struct{}),
+	}
 
-	handler := &protocolHandler{
+	l.handler = &protocolHandler{
 		name:    name,
-		tls:     config,
+		tls:     config.Clone(),
 		acceptF: l.tlsAccept,
 	}
 
-	err := registerWithSharedListener(bindAddress, handler)
-	if err != nil {
+	if err := registerWithSharedListener(bindAddress, l.handler); err != nil {
 		log.Error("failed to register with shared listener", "error", err)
 		return nil, err
 	}
-
-	l.handler = handler
-	l.connCh = make(chan *Connection, 16)
 
 	return l, nil
 }
@@ -345,7 +378,10 @@ func (self *sharedListener) getConfig(info *tls.ClientHelloInfo) (*tls.Config, e
 		*handlerOut = handler
 		cfg := handler.tls
 		if cfg.GetConfigForClient != nil {
-			c, _ := cfg.GetConfigForClient(info)
+			c, err := cfg.GetConfigForClient(info)
+			if err != nil {
+				return nil, fmt.Errorf("unable to get TLS config for handler %s: %w", handler.name, err)
+			}
 			if c != nil {
 				cfg = c
 			}

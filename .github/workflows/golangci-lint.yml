@@ -42,3 +42,12 @@ jobs:
 
           # Optional: if set to true then the action don't cache or restore ~/.cache/go-build.
           # skip-build-cache: true
+
+      # proxytest is its own module, so the root run doesn't reach it. As in its test step, mod mode
+      # lets it pick up a dependency update made to the root module without tidying proxytest first.
+      - name: golangci-lint (proxytest)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          working-directory: proxytest
+          args: --modules-download-mode=mod
